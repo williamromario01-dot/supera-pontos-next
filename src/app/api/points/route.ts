@@ -12,7 +12,7 @@ import {
 import { categoryBelongsToSchool } from "@/lib/category-scope";
 import { isSchoolArchived } from "@/lib/schools";
 import { getOperationalAccessForAuth, subscriptionPastDueResponseForAccess } from "@/lib/subscription-access";
-import { requireSchoolScoringMode, resolveSpecialPointBonusIdempotencyKey, ScoringModeConflictError, SpecialPointBonusValidationError } from "@/lib/school-scoring-mode";
+import { resolveSpecialPointBonusIdempotencyKey, SpecialPointBonusValidationError } from "@/lib/school-scoring-mode";
 
 const DB_NAME = "supera_pontos";
 
@@ -232,8 +232,9 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Common pedagogical credits are mutually exclusive with the automatic engine.
-    // Explicit 100-point special bonuses remain outside both engines.
+    // Manual scoring is always available to authorized roles. Automatic scoring
+    // complements this route and keeps its independent approval workflow.
+    // Explicit 100-point special bonuses retain their dedicated idempotency rule.
     let specialBonusIdempotencyKey: string | null;
     try {
       specialBonusIdempotencyKey = resolveSpecialPointBonusIdempotencyKey(
@@ -247,23 +248,11 @@ export async function POST(request: NextRequest) {
     }
     const specialPointBonus = specialBonusIdempotencyKey !== null;
     const now = new Date();
-    if (!specialPointBonus) {
-      try {
-        await requireSchoolScoringMode(db, effectiveSchoolId, "legacy", now);
-      } catch (error) {
-        if (error instanceof ScoringModeConflictError) {
-          return NextResponse.json({ error: "A escola utiliza aprovaÃ§Ã£o automÃ¡tica para crÃ©ditos pedagÃ³gicos.", code: "WRONG_SCORING_ENGINE" }, { status: 409 });
-        }
-        throw error;
-      }
-    }
-
     const session = client.startSession();
 
     try {
       // 8. Registrar o evento e atualizar o saldo na mesma transação
       await session.withTransaction(async () => {
-        if (!specialPointBonus) await requireSchoolScoringMode(db, effectiveSchoolId, "legacy", now, session);
         await lockCategorySchool(db, effectiveSchoolId, session);
         const current = await categories.findOne({ _id: categoryObjectId }, { session });
         if (!current || current.active === false || !categoryBelongsToSchool(current, effectiveSchoolId)) throw new CategoryConflict("Categoria indisponivel. Recarregue a lista.");
@@ -279,7 +268,10 @@ export async function POST(request: NextRequest) {
           educatorId: auth.userId,
           points,
           createdAt: now,
-          ...(specialPointBonus ? { companyId: student.companyId, schoolId: effectiveSchoolId, source: "special_bonus", idempotencyKey: specialBonusIdempotencyKey } : {}),
+          companyId: student.companyId,
+          schoolId: effectiveSchoolId,
+          source: specialPointBonus ? "special_bonus" : "manual",
+          ...(specialPointBonus ? { idempotencyKey: specialBonusIdempotencyKey } : {}),
         };
 
         await pointEvents.insertOne(pointEvent, { session });
@@ -322,7 +314,6 @@ export async function POST(request: NextRequest) {
     );
   } catch (error) {
     if (error instanceof CategoryConflict) return NextResponse.json({ error: error.message }, { status: 409 });
-    if (error instanceof ScoringModeConflictError) return NextResponse.json({ error: "O modo de pontuaÃ§Ã£o da escola mudou. Recarregue e tente novamente.", code: "WRONG_SCORING_ENGINE" }, { status: 409 });
     console.error("Erro ao lançar pontos:", error);
 
     return NextResponse.json(
