@@ -7,6 +7,7 @@ import type { ReportListItem, WeeklyReport } from "@/lib/weekly-management-repor
 import BookTrackingPanel from "@/components/BookTrackingPanel";
 import PedagogicalEvolutionDashboard from "@/components/PedagogicalEvolutionDashboard";
 import AttendanceMonitoring from "@/components/AttendanceMonitoring";
+import AutomaticActivitySection from "@/components/AutomaticActivitySection";
 import { calculateVariation, immediatelyPrecedes, isoWeekNumber } from "@/lib/weekly-management-report-view";
 
 const number = new Intl.NumberFormat("pt-BR");
@@ -74,29 +75,6 @@ function ExcelDownloadButton({ reportId, schoolId, compact = false }: { reportId
   return <div className={compact ? "text-right" : "mt-5"}><button type="button" onClick={download} disabled={downloading} className={`${compact ? "px-3 py-2 text-xs" : "px-4 py-3 text-sm"} inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 font-black text-white transition hover:bg-emerald-700 disabled:cursor-wait disabled:opacity-70`}><span aria-hidden="true">{downloading ? <Loader2 className="animate-spin" size={17}/> : <Download size={17}/>}</span>{downloading ? "Gerando Excel..." : "Baixar Excel"}</button>{error && <p className="mt-2 max-w-xs text-xs font-semibold text-rose-600" role="alert">{error}</p>}</div>;
 }
 
-function AutomaticActivitySection({ report }: { report: WeeklyReport }) {
-  return <Section
-    title={"Atividades pedag\u00f3gicas"}
-    description={"O cumprimento usa quantidades aprovadas e metas congeladas; pontos proporcionais e b\u00f4nus especiais permanecem separados."}
-  >
-    <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-      <Kpi icon={<BookOpenCheck size={19}/>} label="Quantidade aprovada" value={number.format(report.summary.approvedQuantity || 0)} />
-      <Kpi icon={<BarChart3 size={19}/>} label="Pontos proporcionais" value={number.format(report.summary.pointsAwarded)} />
-      <Kpi icon={<Gift size={19}/>} label={"B\u00f4nus especiais"} value={number.format(report.summary.specialBonusPoints || 0)} />
-      <Kpi icon={<Target size={19}/>} label="Pendentes" value={number.format(report.summary.pendingActivities || 0)} detail={`${number.format(report.summary.correctedActivities || 0)} corrigidas - ${number.format(report.summary.rejectedActivities || 0)} rejeitadas`} />
-    </div>
-    <div className="mt-6 overflow-x-auto">
-      <table className="min-w-full text-left text-sm">
-        <thead><tr className="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500"><th className="px-3 py-3">Aluno</th><th className="px-3 py-3">Categoria</th><th className="px-3 py-3">Meta</th><th className="px-3 py-3">Aprovado</th><th className="px-3 py-3">Cumprimento</th><th className="px-3 py-3">Pontos</th><th className="px-3 py-3">Pend.</th><th className="px-3 py-3">Corr.</th><th className="px-3 py-3">Rej.</th></tr></thead>
-        <tbody>{report.studentMetrics.flatMap((student) => student.categoryMetrics.map((metric) => <tr key={`${student.studentId}-${metric.categoryId}`} className="border-b border-slate-100"><th className="px-3 py-3 font-bold">{student.studentName}</th><td className="px-3 py-3">{metric.categoryName}</td><td className="px-3 py-3">{number.format(metric.goal)}</td><td className="px-3 py-3">{number.format(metric.realized)}</td><td className="px-3 py-3">{percent(metric.performancePercentage)}</td><td className="px-3 py-3">{number.format(metric.creditedPoints || 0)}</td><td className="px-3 py-3">{number.format(metric.pendingActivities || 0)}</td><td className="px-3 py-3">{number.format(metric.correctedActivities || 0)}</td><td className="px-3 py-3">{number.format(metric.rejectedActivities || 0)}</td></tr>))}</tbody>
-      </table>
-    </div>
-    <div className="mt-6 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-      {report.classMetrics.map((item) => <article key={item.classId} className="rounded-2xl border border-slate-200 p-4"><h3 className="font-black">{item.className}</h3><p className="mt-2 text-sm text-slate-600">Quantidade aprovada: <strong>{number.format(item.approvedQuantity || 0)}</strong> - Pontos: <strong>{number.format(item.creditedPoints || 0)}</strong></p><p className="mt-1 text-xs text-slate-500">{number.format(item.pendingActivities || 0)} pendentes - {number.format(item.correctedActivities || 0)} corrigidas - {number.format(item.rejectedActivities || 0)} rejeitadas</p></article>)}
-    </div>
-  </Section>;
-}
-
 export function WeeklyManagementReportView({ report, previous, history, schoolId, detailMode = false }: { report: WeeklyReport | null; previous: WeeklyReport | null; history: ReportListItem[]; schoolId?: string; detailMode?: boolean }) {
   if (!report) return <div className="space-y-6">{!detailMode && <AttendanceMonitoring schoolId={schoolId} />}{!detailMode && <BookTrackingPanel schoolId={schoolId} />}<EmptyState /></div>;
   const comparablePrevious = previous && immediatelyPrecedes(previous.weekStart, report.weekStart) ? previous : null;
@@ -122,7 +100,7 @@ export function WeeklyManagementReportView({ report, previous, history, schoolId
 
     {!comparablePrevious && <div className="rounded-2xl border border-blue-200 bg-blue-50 p-4 text-sm text-blue-800">Primeira semana disponível para comparação.</div>}
 
-    {automatic && <AutomaticActivitySection report={report} />}
+    {automatic && <AutomaticActivitySection reportId={report._id} schoolId={schoolId} summary={report.summary} />}
 
     {report.collaboratorDevelopmentMetrics && <Section title="DESENVOLVIMENTO DOS COLABORADORES" description="Indicadores separados dos alunos e preservados no snapshot semanal."><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{[
       ["Participantes", report.collaboratorDevelopmentMetrics.participants], ["Educadores", report.collaboratorDevelopmentMetrics.educators], ["Administradores", report.collaboratorDevelopmentMetrics.administrators], ["Livros em andamento", report.collaboratorDevelopmentMetrics.booksInProgress], ["Livros concluídos", report.collaboratorDevelopmentMetrics.booksCompleted], ["Questões aprovadas", report.collaboratorDevelopmentMetrics.approvedQuestions], ["Atividades pendentes", report.collaboratorDevelopmentMetrics.pendingActivities], ["Pontos recebidos", report.collaboratorDevelopmentMetrics.pointsReceived], ["Pontos de atenção", report.collaboratorDevelopmentMetrics.attentionBooks], ["Acima de 4,5 meses", report.collaboratorDevelopmentMetrics.aboveDesiredTerm], ["Acima de 6 meses", report.collaboratorDevelopmentMetrics.aboveAdministrativeLimit],

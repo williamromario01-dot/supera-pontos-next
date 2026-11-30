@@ -19,5 +19,8 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
   const report = await db.collection<Document & { _id: string; schoolId: ObjectId }>("weeklyReports").findOne({ _id: id, schoolId: access.schoolId, status: "CLOSED" });
   if (!report) return NextResponse.json({ error: "Relatório não encontrado." }, { status: 404 });
   const view = await loadAttendanceComplement(db, access.schoolId, report as unknown as WeeklyReport);
-  return NextResponse.json({ report: view }, { headers: { "Cache-Control": "no-store" } });
+  const compactView = view.scoringMode === "automatic"
+    ? { ...view, studentMetrics: view.studentMetrics.map((student) => ({ ...student, categoryMetrics: [] })) }
+    : view;
+  return NextResponse.json({ report: compactView }, { headers: { "Cache-Control": "no-store" } });
 }
