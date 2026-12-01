@@ -33,3 +33,18 @@ export async function resolveWeeklyGoal(
   if (!Number.isFinite(fallback) || fallback <= 0) throw new Error("Nenhuma meta semanal válida foi configurada para esta categoria.");
   return { targetQuantity: fallback, unit: typeof category.unit === "string" ? category.unit : null, source: "category_default" };
 }
+
+/** Resolves only an explicitly persisted weekly goal. Automatic activity scoring
+ * must not silently use a category default while a current-week goal is missing. */
+export async function resolveConfiguredWeeklyGoal(
+  db: Pick<Db, "collection">,
+  input: { schoolId: ObjectId; studentId: ObjectId; categoryId: ObjectId; weekStart: string; session?: ClientSession },
+): Promise<Exclude<WeeklyGoalResolution, { source: "category_default" }> | null> {
+  const category = { weeklyGoal: Number.NaN };
+  try {
+    const resolved = await resolveWeeklyGoal(db, { ...input, category });
+    return resolved.source === "category_default" ? null : resolved;
+  } catch {
+    return null;
+  }
+}

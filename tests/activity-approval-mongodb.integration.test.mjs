@@ -29,6 +29,7 @@ import {
   SCORING_MODE_INDEXES,
 } from "../src/lib/school-scoring-mode.ts";
 import { periodForWeekStart } from "../src/lib/weekly-management-report-core.ts";
+import { reconcileActivitiesForConfirmedGoal } from "../src/lib/weekly-goal-confirmation.ts";
 import { loadRoute } from "./helpers/load-route.mjs";
 
 const { closeWeeklyReport } = loadRoute("src/lib/weekly-management-report.ts");
@@ -89,6 +90,12 @@ async function seedSchool({ automatic = true } = {}) {
     db.collection("classes").insertOne({
       _id: new ObjectId(), schoolId: ids.schoolId, educatorId: ids.educatorId,
       studentIds: [ids.studentId], active: true,
+    }),
+    db.collection("weeklyGoals").insertOne({
+      _id: new ObjectId(), companyId: ids.companyId, schoolId: ids.schoolId,
+      studentId: ids.studentId, weekStart: "2026-11-16", status: "confirmed",
+      confirmedAt: new Date("2026-11-16T03:00:00Z"), confirmedBy: ids.educatorId,
+      items: [{ categoryId: ids.categoryId, categoryName: "Categoria teste", goal: 10, unit: "atividades" }],
     }),
   ]);
   if (automatic) {
@@ -232,6 +239,32 @@ test("simultaneous submissions are idempotent and permissions isolate schools an
   );
   assert.equal((await db.collection("pointEvents").countDocuments()), 0);
   assert.equal((await db.collection("users").findOne({ _id: ids.studentId })).points, 0);
+});
+
+test("late goal confirmation credits prior approved activities once and preserves pending activities", async () => {
+  const ids = await seedSchool();
+  await db.collection("weeklyGoals").deleteMany({ schoolId: ids.schoolId });
+  const approved = await submitActivity(client, db, submission(ids, { reportedQuantity: 4, idempotencyKey: "late-goal-approved-submission" }));
+  const pending = await submitActivity(client, db, submission(ids, { reportedQuantity: 2, idempotencyKey: "late-goal-pending-submission" }));
+  assert.equal(approved.awaitingGoal, true); assert.equal(pending.awaitingGoal, true);
+  const decision = await processActivityApproval(client, db, approval(ids, approved.activity._id, { approvedQuantity: 4, idempotencyKey: "late-goal-approved-decision" }));
+  assert.equal(decision.awaitingGoal, true); assert.equal((await db.collection("users").findOne({ _id: ids.studentId })).points, 0);
+  const session = client.startSession(); let first;
+  try {
+    await session.withTransaction(async () => {
+      first = await reconcileActivitiesForConfirmedGoal(db, { companyId: ids.companyId, schoolId: ids.schoolId, classId: null, weekStart: "2026-11-16", items: [{ categoryId: ids.categoryId, categoryName: "Categoria teste", goal: 10, unit: "atividades" }], actorId: ids.educatorId, now: REVIEWED_AT, session });
+    });
+  } finally { await session.endSession(); }
+  assert.equal(first.creditedPoints, 40); assert.equal(first.pendingActivities, 1);
+  assert.equal((await db.collection("users").findOne({ _id: ids.studentId })).points, 40);
+  const secondSession = client.startSession(); let second;
+  try {
+    await secondSession.withTransaction(async () => {
+      second = await reconcileActivitiesForConfirmedGoal(db, { companyId: ids.companyId, schoolId: ids.schoolId, classId: null, weekStart: "2026-11-16", items: [{ categoryId: ids.categoryId, categoryName: "Categoria teste", goal: 10, unit: "atividades" }], actorId: ids.educatorId, now: REVIEWED_AT, session: secondSession });
+    });
+  } finally { await secondSession.endSession(); }
+  assert.equal(second.creditedPoints, 0); assert.equal((await db.collection("users").findOne({ _id: ids.studentId })).points, 40);
+  assert.equal(await db.collection("pointEvents").countDocuments({ source: "weekly_goal_backfill" }), 1);
 });
 
 test("legacy string identifiers complete an approval transaction without duplicate credit", async () => {
@@ -412,6 +445,10 @@ test("automatic credits flow through ranking, history, store redemption and rema
   await db.collection("categories").updateOne(
     { _id: ids.categoryId },
     { $set: { name: "Leitura", weeklyGoal: 3, defaultPoints: 10 } },
+  );
+  await db.collection("weeklyGoals").updateOne(
+    { schoolId: ids.schoolId, studentId: ids.studentId, weekStart: "2026-11-16" },
+    { $set: { "items.0.goal": 3 } },
   );
   const first = await submitActivity(client, db, submission(ids, {
     reportedQuantity: 1, pageReached: 12, idempotencyKey: "integrated-submission-first",

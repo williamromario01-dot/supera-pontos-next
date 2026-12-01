@@ -36,7 +36,7 @@ export async function POST(request: NextRequest) {
       pageReached: body.pageReached ?? null, book: body.book ?? null,
       idempotencyKey: request.headers.get("idempotency-key") ?? body.idempotencyKey,
     });
-    return NextResponse.json({ duplicate: submitted.duplicate, activity: serializeActivity(submitted.activity) }, { status: submitted.duplicate ? 200 : 201 });
+    return NextResponse.json({ duplicate: submitted.duplicate, awaitingGoal: submitted.awaitingGoal, activity: serializeActivity(submitted.activity) }, { status: submitted.duplicate ? 200 : 201 });
   } catch (error) { return activityRouteError(error); }
 }
 

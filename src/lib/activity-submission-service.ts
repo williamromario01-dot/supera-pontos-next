@@ -12,7 +12,7 @@ import {
 import { getActivityWeek } from "./weekly-calendar.ts";
 import { requireSchoolScoringMode, ScoringModeConflictError } from "./school-scoring-mode.ts";
 import { LEARNING_COLLECTIONS } from "./learning-rhythm-model.ts";
-import { resolveWeeklyGoal } from "./weekly-goal-resolution.ts";
+import { resolveConfiguredWeeklyGoal } from "./weekly-goal-resolution.ts";
 
 export type ActivitySubmissionRole = "student" | "educator";
 export class ActivitySubmissionAuthorizationError extends Error {}
@@ -44,7 +44,8 @@ export interface SubmitActivityInput {
 export interface SubmitActivityResult {
   readonly duplicate: boolean;
   readonly activity: ActivityRecord;
-  readonly ledger: WeeklyScoreLedger;
+  readonly ledger: WeeklyScoreLedger | null;
+  readonly awaitingGoal: boolean;
 }
 
 type ServiceClient = Pick<MongoClient, "startSession">;
@@ -66,10 +67,10 @@ async function effectiveCategory(db: ServiceDb, schoolId: ObjectId, studentId: O
     : null;
   const effective: Document = { ...category, ...override, _id: category._id };
   if (effective.active === false) throw new ActivityPersistenceScopeError("category is inactive for the selected school");
-  const weeklyGoal = await resolveWeeklyGoal(db as Pick<Db, "collection">, { schoolId, studentId, categoryId, weekStart, category: effective, session });
-  effective.weeklyGoal = weeklyGoal.targetQuantity;
-  effective.weeklyGoalUnit = weeklyGoal.unit;
-  effective.weeklyGoalSource = weeklyGoal.source;
+  const weeklyGoal = await resolveConfiguredWeeklyGoal(db as Pick<Db, "collection">, { schoolId, studentId, categoryId, weekStart, session });
+  effective.weeklyGoal = weeklyGoal?.targetQuantity ?? null;
+  effective.weeklyGoalUnit = weeklyGoal?.unit ?? null;
+  effective.weeklyGoalSource = weeklyGoal?.source ?? null;
   if (!Number.isSafeInteger(effective.defaultPoints) || effective.defaultPoints < 0) throw new ActivityPersistenceValidationError("effective defaultPoints must be a non-negative integer");
   return effective;
 }
@@ -106,8 +107,7 @@ export async function submitActivityInTransaction(db: ServiceDb, input: SubmitAc
     const submissionAudit = await db.collection(ACTIVITY_COLLECTIONS.auditEvents).findOne({ schoolId: input.schoolId, activityRecordId: duplicate._id, type: "submitted" }, { session });
     if (!submissionAudit || String(submissionAudit.actorId) !== String(input.actorId)) throw new ActivityPersistenceConflictError("idempotency key belongs to another actor");
     const ledger = await ledgers.findOne({ schoolId: input.schoolId, studentId: duplicate.studentId, categoryId: duplicate.categoryId, weekStart: duplicate.weekStart }, { session });
-    if (!ledger) throw new ActivityPersistenceConflictError("duplicate submission has no frozen ledger");
-    return { duplicate: true, activity: duplicate, ledger };
+    return { duplicate: true, activity: duplicate, ledger, awaitingGoal: !ledger };
   }
   const student = await db.collection("users").findOne({ _id: input.studentId, companyId: input.companyId, schoolId: { $in: variants(input.schoolId) }, role: "student", active: { $ne: false } }, { session });
   if (!student) throw new ActivitySubmissionNotFoundError("student was not found in the selected school");
@@ -122,6 +122,19 @@ export async function submitActivityInTransaction(db: ServiceDb, input: SubmitAc
     }, { session });
     if (!assignment) throw new ActivityPersistenceScopeError("book is not actively assigned to this student and category");
   }
+  if (category.weeklyGoal === null) {
+    await activities.insertOne(activity, { session });
+    await db.collection(ACTIVITY_COLLECTIONS.auditEvents).insertOne({
+      _id: new ObjectId(), companyId: activity.companyId, schoolId: activity.schoolId,
+      studentId: activity.studentId, categoryId: activity.categoryId,
+      activityRecordId: activity._id, weekStart: activity.weekStart, type: "submitted",
+      actorId: input.actorId, actorRole: input.actorRole, idempotencyKey: activity.submissionIdempotencyKey,
+      before: null, after: { status: "pending", approvedQuantity: null, revision: 0 },
+      quantityDelta: 0, calculatedPointsDelta: 0, creditedPointsDelta: 0,
+      pointEventId: null, justification: null, occurredAt: now,
+    }, { session });
+    return { duplicate: false, activity, ledger: null, awaitingGoal: true };
+  }
   const plan = buildActivitySubmissionPersistencePlan({
     activity,
     actorId: input.actorId,
@@ -134,7 +147,7 @@ export async function submitActivityInTransaction(db: ServiceDb, input: SubmitAc
   if (!frozenLedger) throw new ActivityPersistenceConflictError("weekly configuration could not be frozen");
   await activities.insertOne(plan.activity, { session });
   await db.collection(ACTIVITY_COLLECTIONS.auditEvents).insertOne(plan.auditEvent, { session });
-  return { duplicate: false, activity: plan.activity, ledger: frozenLedger };
+  return { duplicate: false, activity: plan.activity, ledger: frozenLedger, awaitingGoal: false };
 }
 
 export async function activityVisibilityFilter(db: ServiceDb, input: { actorId: ObjectId; actorRole: "student" | "educator" | "admin" | "super_admin"; schoolId: ObjectId; pendingOnly?: boolean }) {

@@ -57,7 +57,8 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       approvedQuantity: result.approvedQuantity, weeklyGoal: result.targetQuantity,
       maximumPoints: result.maximumPoints, calculatedPoints: result.calculatedPoints,
       pointsDifference: result.pointsDifference, resultingBalance: result.resultingBalance,
-      weeklyProgress: result.targetQuantity > 0 ? Math.min(1, result.approvedQuantity / result.targetQuantity) : 0,
+      awaitingGoal: result.awaitingGoal,
+      weeklyProgress: result.targetQuantity && result.targetQuantity > 0 ? Math.min(1, result.approvedQuantity / result.targetQuantity) : 0,
       activityRevision: result.activityRevision, ledgerRevision: result.ledgerRevision,
       adjustmentPendencyId: result.adjustmentPendencyId ? String(result.adjustmentPendencyId) : null,
     });

@@ -53,6 +53,7 @@ function fixture({ reportedQuantity = 3, balance = 0 } = {}) {
     activityAdjustmentPendencies: [],
     users: [{ _id: studentId, companyId, schoolId, role: "student", active: true, points: balance }],
     categories: [{ _id: categoryId, schoolId, active: true, weeklyGoal: 10, defaultPoints: 100 }],
+    weeklyGoals: [{ _id: new ObjectId(), schoolId, studentId, weekStart: activity.weekStart, status: "confirmed", items: [{ categoryId, goal: 10, unit: "atividades" }] }],
     pointEvents: [],
     schoolScoringModeChanges: [{ _id: new ObjectId(), companyId, schoolId, previousMode: "legacy", futureMode: "automatic", requestedBy: educatorId, requestedByRole: "admin", requestedAt: new Date("2026-11-15T12:00:00Z"), effectiveAt: new Date("2026-11-16T03:00:00Z"), idempotencyKey: "mode-change-fixture" }],
   };
@@ -117,6 +118,16 @@ test("simple approval atomically credits the proportional difference", async () 
   assert.equal(f.state.weeklyScoreLedgers[0].creditedPoints, 30);
   assert.equal(f.state.activityRecords[0].status, "approved");
   assert.equal(f.state.activityAuditEvents.length, 1);
+});
+
+test("approval before goal preserves the decision without crediting points", async () => {
+  const f = fixture(); f.state.weeklyGoals.length = 0;
+  const result = await processActivityApproval(f.client, f.db, f.input());
+  assert.equal(result.awaitingGoal, true); assert.equal(result.ledgerId, null);
+  assert.equal(result.pointsDifference, 0); assert.equal(f.state.users[0].points, 0);
+  assert.equal(f.state.activityRecords[0].status, "approved");
+  assert.equal(f.state.activityRecords[0].approvedQuantity, 3);
+  assert.equal(f.state.weeklyScoreLedgers.length, 0); assert.equal(f.state.pointEvents.length, 0);
 });
 
 test("legacy activity identifiers stored as strings are normalized inside the transaction", async () => {

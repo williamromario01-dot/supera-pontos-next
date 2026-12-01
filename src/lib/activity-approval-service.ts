@@ -29,6 +29,7 @@ import {
   requireSchoolScoringMode,
   ScoringModeConflictError,
 } from "./school-scoring-mode.ts";
+import { resolveConfiguredWeeklyGoal } from "./weekly-goal-resolution.ts";
 
 export type ActivityApprovalRole = "educator" | "admin" | "super_admin" | "company_admin";
 
@@ -41,17 +42,18 @@ export interface ActivityApprovalResult {
   readonly state: "applied" | "duplicate" | "pending_adjustment";
   readonly duplicate: boolean;
   readonly activityId: ObjectId;
-  readonly ledgerId: ObjectId;
+  readonly ledgerId: ObjectId | null;
   readonly pointEventId: ObjectId | null;
   readonly pointsDifference: number;
   readonly resultingBalance: number;
   readonly activityRevision: number;
-  readonly ledgerRevision: number;
+  readonly ledgerRevision: number | null;
   readonly adjustmentPendencyId: ObjectId | null;
   readonly approvedQuantity: number;
-  readonly targetQuantity: number;
+  readonly targetQuantity: number | null;
   readonly maximumPoints: number;
   readonly calculatedPoints: number;
+  readonly awaitingGoal: boolean;
 }
 
 export interface ActivityApprovalInput {
@@ -137,6 +139,7 @@ function resultFromAudit(audit: ActivityAuditEvent, ledger: WeeklyScoreLedger, b
     targetQuantity: ledger.configurationSnapshot.targetQuantity,
     maximumPoints: ledger.configurationSnapshot.maximumPoints,
     calculatedPoints: ledger.calculatedPoints,
+    awaitingGoal: false,
   };
 }
 
@@ -198,7 +201,7 @@ export async function processActivityApprovalInTransaction(
       throw new ActivityPersistenceConflictError("idempotency key belongs to another adjustment request");
     }
     const pendingLedger = await ledgers.findOne({ _id: pendingAdjustment.weeklyScoreLedgerId, schoolId: input.schoolId }, { session });
-    const pendingStudent = await users.findOne({ _id: pendingAdjustment.studentId, schoolId: input.schoolId, role: "student" }, { session });
+    const pendingStudent = await users.findOne({ _id: pendingAdjustment.studentId, schoolId: input.schoolId, role: "student" }, { session, projection: { points: 1 } });
     if (!pendingLedger || !pendingStudent) throw new ActivityPersistenceConflictError("pending adjustment result is incomplete");
     return {
       state: "pending_adjustment",
@@ -215,6 +218,7 @@ export async function processActivityApprovalInTransaction(
       targetQuantity: pendingLedger.configurationSnapshot.targetQuantity,
       maximumPoints: pendingLedger.configurationSnapshot.maximumPoints,
       calculatedPoints: pendingLedger.calculatedPoints,
+      awaitingGoal: false,
     };
   }
 
@@ -224,9 +228,17 @@ export async function processActivityApprovalInTransaction(
       throw new ActivityPersistenceConflictError("idempotency key belongs to another activity decision");
     }
     const ledger = await ledgers.findOne({ schoolId: input.schoolId, studentId: duplicate.studentId, categoryId: duplicate.categoryId, weekStart: duplicate.weekStart }, { session });
-    const student = await users.findOne({ _id: duplicate.studentId, schoolId: input.schoolId, role: "student" }, { session });
-    if (!ledger || !student) throw new ActivityPersistenceConflictError("idempotent approval result is incomplete");
-    return resultFromAudit(duplicate, ledger, Number(student.points ?? 0));
+    const student = await users.findOne({ _id: duplicate.studentId, schoolId: input.schoolId, role: "student" }, { session, projection: { points: 1 } });
+    if (!student) throw new ActivityPersistenceConflictError("idempotent approval result is incomplete");
+    if (ledger) return resultFromAudit(duplicate, ledger, Number(student.points ?? 0));
+    return {
+      state: "duplicate", duplicate: true, activityId: duplicate.activityRecordId,
+      ledgerId: null, pointEventId: null, pointsDifference: 0,
+      resultingBalance: Number(student.points ?? 0), activityRevision: duplicate.after.revision,
+      ledgerRevision: null, adjustmentPendencyId: null,
+      approvedQuantity: duplicate.after.approvedQuantity ?? 0, targetQuantity: null,
+      maximumPoints: 0, calculatedPoints: 0, awaitingGoal: true,
+    };
   }
 
   const storedActivity = await activities.findOne({ _id: input.activityId, schoolId: { $in: idVariants(input.schoolId) } }, { session });
@@ -279,7 +291,47 @@ export async function processActivityApprovalInTransaction(
     weekStart: activity.weekStart,
   }, { session });
   if (!ledger) {
-    const configuration = categoryConfiguration(category);
+    const configuredGoal = await resolveConfiguredWeeklyGoal(db as Pick<Db, "collection">, {
+      schoolId: input.schoolId, studentId: activity.studentId,
+      categoryId: activity.categoryId, weekStart: activity.weekStart, session,
+    });
+    if (!configuredGoal) {
+      const nextRevision = activity.revision + 1;
+      requireMatched(await activities.updateOne({
+        _id: activity._id, schoolId: { $in: idVariants(input.schoolId) }, revision: activity.revision,
+      }, { $set: {
+        status: input.decision, approvedQuantity: input.approvedQuantity,
+        reviewedByEducatorId: input.educatorId, reviewedAt: now,
+        lastDecisionIdempotencyKey: input.idempotencyKey.trim(), updatedAt: now,
+      }, $inc: { revision: 1 } }, { session }), "activity was concurrently modified");
+      await audits.insertOne({
+        _id: new ObjectId(), companyId: activity.companyId, schoolId: activity.schoolId,
+        studentId: activity.studentId, categoryId: activity.categoryId,
+        activityRecordId: activity._id, weekStart: activity.weekStart, type: input.decision,
+        actorId: input.educatorId, actorRole: input.actorRole,
+        idempotencyKey: input.idempotencyKey.trim(),
+        before: { status: activity.status, approvedQuantity: activity.approvedQuantity, revision: activity.revision },
+        after: { status: input.decision, approvedQuantity: input.approvedQuantity, revision: nextRevision },
+        quantityDelta: input.approvedQuantity - (activity.approvedQuantity ?? 0),
+        calculatedPointsDelta: 0, creditedPointsDelta: 0, pointEventId: null,
+        justification: input.justification ?? null, occurredAt: now,
+      }, { session });
+      if (activity.book?.bookId && ObjectId.isValid(activity.book.bookId)) {
+        await db.collection(LEARNING_COLLECTIONS.assignments).updateOne({
+          schoolId: activity.schoolId, studentId: activity.studentId,
+          bookId: new ObjectId(activity.book.bookId), categoryId: activity.categoryId, active: { $ne: false },
+        }, { $inc: { completedQuestions: input.approvedQuantity - (activity.approvedQuantity ?? 0) }, $set: { lastValidActivityAt: now, updatedAt: now } }, { session });
+      }
+      return {
+        state: "applied", duplicate: false, activityId: activity._id, ledgerId: null,
+        pointEventId: null, pointsDifference: 0, resultingBalance: Number(student.points ?? 0),
+        activityRevision: nextRevision, ledgerRevision: null, adjustmentPendencyId: null,
+        approvedQuantity: input.approvedQuantity, targetQuantity: null, maximumPoints: 0,
+        calculatedPoints: 0, awaitingGoal: true,
+      };
+    }
+    const categoryPoints = categoryConfiguration(category);
+    const configuration = { targetQuantity: configuredGoal.targetQuantity, maximumPoints: categoryPoints.maximumPoints };
     ledger = buildWeeklyLedgerInsert({
       companyId: activity.companyId,
       schoolId: activity.schoolId,
@@ -360,6 +412,7 @@ export async function processActivityApprovalInTransaction(
       targetQuantity: ledger.configurationSnapshot.targetQuantity,
       maximumPoints: ledger.configurationSnapshot.maximumPoints,
       calculatedPoints: ledger.calculatedPoints,
+      awaitingGoal: false,
     };
   }
 
@@ -429,5 +482,6 @@ export async function processActivityApprovalInTransaction(
     targetQuantity: plan.nextLedger.configurationSnapshot.targetQuantity,
     maximumPoints: plan.nextLedger.configurationSnapshot.maximumPoints,
     calculatedPoints: plan.nextLedger.calculatedPoints,
+    awaitingGoal: false,
   };
 }

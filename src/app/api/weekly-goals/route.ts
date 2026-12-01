@@ -1,14 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ObjectId, type Document } from "mongodb";
+
 import clientPromise from "@/lib/mongodb";
 import { authenticateRequest, hasRequiredRole, schoolExists } from "@/lib/auth";
 import { getCategoryScopeFilter } from "@/lib/category-scope";
-import { getSundayWeekStart, parseCivilDate, resolveOperationalSchoolId } from "@/lib/planner";
-import { isProtectedWeeklyDate } from "@/lib/weekly-management-report-core";
+import { parseCivilDate, resolveOperationalSchoolId } from "@/lib/planner";
+import { getActivityWeek } from "@/lib/weekly-calendar";
+import { reconcileActivitiesForConfirmedGoal, WeeklyGoalConflictError } from "@/lib/weekly-goal-confirmation";
 
 const STAFF = ["super_admin", "admin", "educator"] as const;
 const bad = (error: string, status = 400) => NextResponse.json({ error }, { status });
 const variants = (id: ObjectId) => [id, id.toHexString()];
+const officialWeekStart = (date: string) => getActivityWeek(new Date(`${date}T12:00:00Z`)).weekStart;
+const temporalState = (weekStart: string, now = new Date()) => {
+  const current = getActivityWeek(now).weekStart;
+  return weekStart < current ? "closed" : weekStart > current ? "future" : "current";
+};
 
 async function scope(request: NextRequest, body?: Record<string, unknown>) {
   const result = await authenticateRequest(request);
@@ -30,7 +37,7 @@ export async function GET(request: NextRequest) {
     if ("error" in access) return access.error;
     const requested = parseCivilDate(request.nextUrl.searchParams.get("weekStart"));
     if (!requested) return bad("Semana inválida.");
-    const weekStart = getSundayWeekStart(requested);
+    const weekStart = officialWeekStart(requested);
     const db = (await clientPromise).db("supera_pontos");
     let effectiveClassId: ObjectId | null = access.classId ?? null;
     if (access.auth.role === "student") {
@@ -48,7 +55,17 @@ export async function GET(request: NextRequest) {
       const quantities = new Map(ledgers.map((ledger) => [String(ledger.categoryId), Number(ledger.approvedQuantity ?? 0)]));
       items = items.map((item: Document) => ({ ...item, realized: quantities.get(String(item.categoryId)) ?? 0 }));
     }
-    return NextResponse.json({ weekStart, scope: effectiveClassId ? "class" : "school", goal: goal ? { id: String(goal._id), weekStart, classId: goal.classId ? String(goal.classId) : null, items, updatedAt: goal.updatedAt, updatedBy: goal.updatedBy ? String(goal.updatedBy) : null, history: goal.history ?? [] } : null });
+    const period = temporalState(weekStart);
+    const locked = period === "closed" || period === "current" && Boolean(goal);
+    const awaitingFilter: Document = { schoolId: { $in: variants(access.schoolId) }, weekStart };
+    if (effectiveClassId) {
+      const classroom = await db.collection("classes").findOne({ _id: effectiveClassId, schoolId: { $in: variants(access.schoolId) } }, { projection: { studentIds: 1 } });
+      const studentIds = (classroom?.studentIds ?? []).filter((id: unknown) => ObjectId.isValid(String(id))).map((id: unknown) => new ObjectId(String(id)));
+      awaitingFilter.studentId = { $in: studentIds.flatMap(variants) };
+    }
+    const awaitingGoalActivities = goal ? 0 : await db.collection("activityRecords").countDocuments(awaitingFilter);
+    const status = !goal ? period === "future" ? "future_editable" : period === "closed" ? "closed" : "not_configured" : locked ? "confirmed_locked" : "future_editable";
+    return NextResponse.json({ weekStart, scope: effectiveClassId ? "class" : "school", status, locked, awaitingGoalActivities, goal: goal ? { id: String(goal._id), weekStart, classId: goal.classId ? String(goal.classId) : null, items, updatedAt: goal.updatedAt, updatedBy: goal.updatedBy ? String(goal.updatedBy) : null, confirmedAt: goal.confirmedAt ?? (locked ? goal.createdAt : null), confirmedBy: goal.confirmedBy ? String(goal.confirmedBy) : locked && goal.createdBy ? String(goal.createdBy) : null, history: goal.history ?? [] } : null });
   } catch (error) { console.error("Erro ao consultar meta semanal:", error); return bad("Erro interno ao consultar meta semanal.", 500); }
 }
 
@@ -61,9 +78,12 @@ export async function PUT(request: NextRequest) {
     if (!(await schoolExists(access.schoolId))) return bad("Escola não encontrada.", 404);
     const requested = parseCivilDate(body.weekStart);
     if (!requested) return bad("Semana inválida.");
-    const weekStart = getSundayWeekStart(requested);
-    if (isProtectedWeeklyDate(weekStart)) return bad("Semanas fechadas não podem ter suas metas reescritas por este fluxo.", 409);
-    const db = (await clientPromise).db("supera_pontos");
+    const weekStart = officialWeekStart(requested);
+    const period = temporalState(weekStart);
+    if (period === "closed") return bad("Semanas encerradas não podem receber ou alterar metas.", 409);
+    if (period === "current" && body.confirmCurrentWeek !== true) return bad("Confirme explicitamente o bloqueio das metas da semana vigente.", 409);
+    const client = await clientPromise;
+    const db = client.db("supera_pontos");
     if (access.auth.role === "educator") {
       if (!access.classId) return bad("Educadores devem selecionar uma turma.", 403);
       const assigned = await db.collection("classes").findOne({ _id: access.classId, schoolId: { $in: variants(access.schoolId) }, educatorId: { $in: variants(access.auth.userId) }, active: { $ne: false } });
@@ -82,16 +102,31 @@ export async function PUT(request: NextRequest) {
     const categories = parsed.length ? await db.collection("categories").find({ $and: [getCategoryScopeFilter(access.schoolId), { _id: { $in: parsed.map((item) => item.categoryId!) } }] }).toArray() : [];
     if (categories.length !== parsed.length) return bad("Uma ou mais categorias não pertencem à escola.", 403);
     const names = new Map(categories.map((category) => [String(category._id), String(category.name ?? "")]));
-    const items = parsed.map((item) => ({ categoryId: item.categoryId, categoryName: names.get(String(item.categoryId)) ?? "", goal: item.goal, unit: item.unit }));
+    const items = parsed.map((item) => ({ categoryId: item.categoryId!, categoryName: names.get(String(item.categoryId)) ?? "", goal: item.goal, unit: item.unit }));
     const identity: Document = { schoolId: access.schoolId, weekStart, classId: access.classId ?? null };
-    const previous = await db.collection("weeklyGoals").findOne(identity);
+    const school = await db.collection("schools").findOne({ _id: access.schoolId }, { projection: { companyId: 1 } });
+    if (!school?.companyId || !ObjectId.isValid(String(school.companyId))) return bad("Empresa da unidade não identificada.", 409);
     const now = new Date();
-    const update: Document = {
-      $set: { items, updatedBy: access.auth.userId, updatedAt: now },
-      $setOnInsert: { schoolId: access.schoolId, weekStart, classId: access.classId ?? null, createdBy: access.auth.userId, createdAt: now },
-    };
-    if (previous) update.$push = { history: { items: previous.items ?? [], changedBy: access.auth.userId, changedAt: now } };
-    await db.collection("weeklyGoals").updateOne(identity, update, { upsert: true });
-    return NextResponse.json({ message: "Metas semanais salvas.", goal: { weekStart, classId: access.classId ? String(access.classId) : null, items: items.map((item) => ({ ...item, categoryId: String(item.categoryId) })), updatedBy: String(access.auth.userId), updatedAt: now } });
-  } catch (error) { console.error("Erro ao salvar meta semanal:", error); return bad("Erro interno ao salvar meta semanal.", 500); }
+    const session = client.startSession();
+    let reconciliation = { creditedActivities: 0, creditedPoints: 0, pendingActivities: 0 };
+    try {
+      await session.withTransaction(async () => {
+        const serialization = await db.collection("schools").updateOne({ _id: access.schoolId, active: { $ne: false } }, { $inc: { weeklyGoalMutationRevision: 1 } }, { session });
+        if (serialization.matchedCount !== 1) throw new WeeklyGoalConflictError("A unidade foi alterada simultaneamente.");
+        const previous = await db.collection("weeklyGoals").findOne(identity, { session });
+        if (period === "current" && previous) throw new WeeklyGoalConflictError("As metas desta semana já estão confirmadas e bloqueadas.");
+        if (period === "current" && access.classId) {
+          const frozenSchoolGoal = await db.collection("weeklyGoals").findOne({ schoolId: { $in: variants(access.schoolId) }, weekStart, $or: [{ classId: null }, { classId: { $exists: false } }] }, { session, projection: { _id: 1 } });
+          if (frozenSchoolGoal) throw new WeeklyGoalConflictError("Uma meta efetiva da unidade já está congelada para esta turma nesta semana.");
+        }
+        const update: Document = { $set: { items, updatedBy: access.auth.userId, updatedAt: now, ...(period === "current" ? { confirmedAt: now, confirmedBy: access.auth.userId, status: "confirmed" } : { status: "draft" }) }, $setOnInsert: { _id: new ObjectId(), schoolId: access.schoolId, weekStart, classId: access.classId ?? null, createdBy: access.auth.userId, createdAt: now } };
+        if (previous) update.$push = { history: { items: previous.items ?? [], changedBy: access.auth.userId, changedAt: now } };
+        const filter = previous ? { ...identity, _id: previous._id, updatedAt: previous.updatedAt } : { ...identity, _id: { $exists: false } };
+        const saved = await db.collection("weeklyGoals").updateOne(filter, update, { upsert: !previous, session });
+        if (previous && saved.matchedCount !== 1) throw new WeeklyGoalConflictError("As metas foram alteradas simultaneamente. Recarregue a página.");
+        if (period === "current") reconciliation = await reconcileActivitiesForConfirmedGoal(db, { companyId: new ObjectId(String(school.companyId)), schoolId: access.schoolId, classId: access.classId ?? null, weekStart, items, actorId: access.auth.userId, now, session });
+      });
+    } finally { await session.endSession(); }
+    return NextResponse.json({ message: period === "current" ? "Metas confirmadas e bloqueadas." : "Metas futuras salvas.", reconciliation, goal: { weekStart, classId: access.classId ? String(access.classId) : null, items: items.map((item) => ({ ...item, categoryId: String(item.categoryId) })), updatedBy: String(access.auth.userId), updatedAt: now, confirmedAt: period === "current" ? now : null, confirmedBy: period === "current" ? String(access.auth.userId) : null } });
+  } catch (error) { console.error("Erro ao salvar meta semanal:", error); if (error instanceof WeeklyGoalConflictError) return bad(error.message, 409); return bad("Erro interno ao salvar meta semanal.", 500); }
 }

@@ -43,7 +43,7 @@ function fixture(options = {}) {
     users: [{ _id: studentId, companyId, schoolId, role: "student", active: true, points: 77 }],
     classes: [{ _id: new ObjectId(), schoolId, educatorId, studentIds: [studentId], active: true }],
     categories: [{ _id: categoryId, schoolId, active: true, weeklyGoal: 10, defaultPoints: 100 }],
-    categoryOverrides: [], weeklyGoals: [], activityRecords: [], weeklyScoreLedgers: [], activityAuditEvents: [], pointEvents: [],
+    categoryOverrides: [], weeklyGoals: [{ _id: new ObjectId(), schoolId, studentId, weekStart: "2026-11-16", status: "confirmed", items: [{ categoryId, goal: 10, unit: "atividades" }] }], activityRecords: [], weeklyScoreLedgers: [], activityAuditEvents: [], pointEvents: [],
     schoolScoringModeChanges: [{ _id: new ObjectId(), companyId, schoolId, previousMode: "legacy", futureMode: "automatic", requestedBy: educatorId, requestedByRole: "admin", requestedAt: new Date("2026-11-15T12:00:00Z"), effectiveAt: new Date("2026-11-16T03:00:00Z"), idempotencyKey: "submission-mode-fixture" }],
   };
   let queue = Promise.resolve();
@@ -110,6 +110,7 @@ test("effective school override supplies weekly goal and maximum points", async 
   const f = fixture({ schoolId: new ObjectId("6ab7dd70428f96c0cae8f35c"), categoryId: new ObjectId("6aaec880615f95e32eb71819") });
   delete f.state.categories[0].schoolId;
   f.state.categoryOverrides.push({ schoolId: f.schoolId, categoryId: f.categoryId, weeklyGoal: 7, defaultPoints: 70, active: true });
+  f.state.weeklyGoals[0].items[0].goal = 7;
   const result = await submitActivity(f.client, f.db, f.input());
   assert.equal(result.ledger.configurationSnapshot.targetQuantity, 7);
   assert.equal(result.ledger.configurationSnapshot.maximumPoints, 70);
@@ -126,4 +127,12 @@ test("quantity, page and closed-week validation fail before writes", async () =>
 test("book is optional and prepared fields remain null", async () => {
   const f = fixture(); const result = await submitActivity(f.client, f.db, f.input({ book: null }));
   assert.equal(result.activity.book, null);
+});
+
+test("activity is preserved without a configured goal and does not create a fictitious ledger", async () => {
+  const f = fixture(); f.state.weeklyGoals.length = 0;
+  const result = await submitActivity(f.client, f.db, f.input());
+  assert.equal(result.awaitingGoal, true); assert.equal(result.ledger, null);
+  assert.equal(f.state.activityRecords.length, 1); assert.equal(f.state.weeklyScoreLedgers.length, 0);
+  assert.equal(f.state.users[0].points, 77); assert.equal(f.state.pointEvents.length, 0);
 });

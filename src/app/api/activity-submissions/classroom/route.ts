@@ -32,7 +32,8 @@ export async function POST(request: NextRequest) {
     });
     return NextResponse.json({
       duplicate: saved.duplicate, activity: serializeActivity(saved.activity), pointsDifference: saved.approval.pointsDifference,
-      resultingBalance: saved.approval.resultingBalance, weeklyProgress: saved.approval.targetQuantity > 0 ? saved.approval.approvedQuantity / saved.approval.targetQuantity : 0,
+      resultingBalance: saved.approval.resultingBalance, awaitingGoal: saved.approval.awaitingGoal,
+      weeklyProgress: saved.approval.targetQuantity && saved.approval.targetQuantity > 0 ? saved.approval.approvedQuantity / saved.approval.targetQuantity : 0,
     }, { status: saved.duplicate ? 200 : 201 });
   } catch (error) { return activityRouteError(error); }
 }
